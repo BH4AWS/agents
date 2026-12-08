@@ -37,6 +37,92 @@ import (
 	utilfeature "github.com/openkruise/agents/pkg/utils/feature"
 )
 
+func TestRuntimeStateInjector(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		profile       string
+		runtime       string
+		hookEnabled   bool
+		hookError     bool
+		missingConfig bool
+		wantCalls     int
+	}{
+		{name: "nil hook preserves legacy injection", profile: RuntimeInjectionProfileLegacy, runtime: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime},
+		{name: "legacy runtime", profile: RuntimeInjectionProfileLegacy, runtime: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime, hookEnabled: true, wantCalls: 1},
+		{name: "all-in-one runtime", profile: RuntimeInjectionProfileAllInOne, runtime: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime, hookEnabled: true, wantCalls: 1},
+		{name: "nil hook preserves all-in-one injection", profile: RuntimeInjectionProfileAllInOne, runtime: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime},
+		{name: "CSI only does not inject runtime state", profile: RuntimeInjectionProfileLegacy, runtime: agentsv1alpha1.RuntimeConfigForInjectCsiMount, hookEnabled: true},
+		{name: "legacy hook failure is propagated", profile: RuntimeInjectionProfileLegacy, runtime: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime, hookEnabled: true, hookError: true, wantCalls: 1},
+		{name: "all-in-one hook failure is propagated", profile: RuntimeInjectionProfileAllInOne, runtime: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime, hookEnabled: true, hookError: true, wantCalls: 1},
+		{name: "failed template never invokes hook", profile: RuntimeInjectionProfileLegacy, runtime: agentsv1alpha1.RuntimeConfigForInjectAgentRuntime, hookEnabled: true, missingConfig: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := RuntimeStateInjector
+			t.Cleanup(func() { RuntimeStateInjector = previous })
+			RuntimeStateInjector = nil
+			calls := 0
+			hookErr := errors.New("state injection rejected")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "business", Image: "business:test", Env: []corev1.EnvVar{}, VolumeMounts: []corev1.VolumeMount{}}}}}
+			business := pod.Spec.Containers[0].DeepCopy()
+			if tc.hookEnabled {
+				RuntimeStateInjector = func(callCtx context.Context, injectedPod *corev1.Pod) error {
+					calls++
+					if callCtx != ctx || injectedPod != pod {
+						t.Fatal("hook must receive the original context and assembled pod")
+					}
+					if len(injectedPod.Spec.InitContainers) == 0 {
+						t.Fatal("hook ran before runtime containers were assembled")
+					}
+					if tc.hookError {
+						return hookErr
+					}
+					injectedPod.Spec.Volumes = append(injectedPod.Spec.Volumes, corev1.Volume{Name: "test-state", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+					return nil
+				}
+			}
+			config := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: SandboxInjectionConfigName, Namespace: utils.DefaultSandboxDeployNamespace},
+				Data: map[string]string{
+					agentsv1alpha1.RuntimeConfigForInjectAgentRuntime: `{"mainContainer":{},"csiSidecar":[{"name":"agent-runtime","image":"runtime:test"}],"volume":[]}`,
+					agentsv1alpha1.RuntimeConfigForInjectCsiMount:     `{"mainContainer":{},"csiSidecar":[{"name":"csi-sidecar","image":"csi:test"}],"volume":[]}`,
+					KeyRuntimeAIOInjectionConfig:                      `{"mainContainer":{},"initContainers":[{"name":"agent-runtime","image":"runtimed:test","restartPolicy":"Always","env":[{"name":"RUNTIMED_ENABLED_SERVICES","value":"agent-runtime"}]}],"volume":[]}`,
+				},
+			}
+			if tc.missingConfig {
+				config.Data = nil
+			}
+			sandbox := &agentsv1alpha1.Sandbox{Spec: agentsv1alpha1.SandboxSpec{Runtimes: []agentsv1alpha1.RuntimeConfig{{Name: tc.runtime}}}}
+			cli := fake.NewClientBuilder().WithObjects(config).Build()
+			err := InjectSandboxRuntimes(ctx, sandbox, pod, cli, RuntimeInjectionOptions{
+				ResumeProfile: tc.profile,
+				AIORuntimes:   []string{agentsv1alpha1.RuntimeConfigForInjectAgentRuntime},
+			})
+			if tc.hookError {
+				if !errors.Is(err, hookErr) {
+					t.Fatalf("error = %v, want hook error", err)
+				}
+			} else if tc.missingConfig {
+				if err == nil {
+					t.Fatal("missing template must fail before invoking the hook")
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if calls != tc.wantCalls {
+				t.Fatalf("hook called %d times, want %d", calls, tc.wantCalls)
+			}
+			if !reflect.DeepEqual(business, &pod.Spec.Containers[0]) {
+				t.Fatal("runtime-state customization must not alter the business container")
+			}
+			if got := findVolumeByName(pod.Spec.Volumes, "test-state"); got != (tc.wantCalls > 0 && !tc.hookError) {
+				t.Fatalf("state volume present = %t", got)
+			}
+		})
+	}
+}
+
 func TestInjectPodTemplateCSIAndRuntimeSidecar(t *testing.T) {
 	tests := []struct {
 		name                    string

@@ -33,6 +33,9 @@ import (
 	trafficproxy "github.com/openkruise/agents/pkg/utils/sidecarutils/traffic-proxy"
 )
 
+// RuntimeStateInjector is bound at startup; nil preserves template-only injection.
+var RuntimeStateInjector func(context.Context, *corev1.Pod) error
+
 // InjectSandboxRuntimes is the pod-creation entrypoint for sidecar injection.
 // opts carries controller-owned decisions: the runtimes that may run inside the
 // all-in-one container, the RuntimeAIO feature gate for new-pod selection, and
@@ -189,5 +192,8 @@ func finalizeRuntimeInjection(ctx context.Context, sandbox *agentsv1alpha1.Sandb
 		identity.InjectAllCAIntoContainers(ctx, sandbox, pod)
 	}
 
+	if injected.Has(agentsv1alpha1.RuntimeConfigForInjectAgentRuntime) && RuntimeStateInjector != nil {
+		return RuntimeStateInjector(ctx, pod)
+	}
 	return nil
 }
